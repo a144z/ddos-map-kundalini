@@ -37,40 +37,6 @@ const CYBERPUNK_PALETTE = [
   "#d600ff", // Magenta-purple
 ]
 
-// Convert hex to RGB
-function hexToRgb(hex: string): [number, number, number] {
-  const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex)
-  return result
-    ? [
-        parseInt(result[1], 16),
-        parseInt(result[2], 16),
-        parseInt(result[3], 16),
-      ]
-    : [0, 0, 0]
-}
-
-// Calculate color distance (Euclidean distance in RGB space)
-function colorDistance(color1: string, color2: string): number {
-  const [r1, g1, b1] = hexToRgb(color1)
-  const [r2, g2, b2] = hexToRgb(color2)
-  return Math.sqrt(Math.pow(r2 - r1, 2) + Math.pow(g2 - g1, 2) + Math.pow(b2 - b1, 2))
-}
-
-// Find closest cyberpunk color
-function findClosestCyberpunkColor(originalColor: string): string {
-  let closestColor = CYBERPUNK_PALETTE[0]
-  let minDistance = Infinity
-
-  CYBERPUNK_PALETTE.forEach(cyberpunkColor => {
-    const distance = colorDistance(originalColor, cyberpunkColor)
-    if (distance < minDistance) {
-      minDistance = distance
-      closestColor = cyberpunkColor
-    }
-  })
-
-  return closestColor
-}
 
 // Earth's 7 Chakras - each gets a unique cyberpunk color from red to purple
 export const CHAKRAS: Chakra[] = [

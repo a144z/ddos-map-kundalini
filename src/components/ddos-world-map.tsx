@@ -36,66 +36,54 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
   const snakeProgressRef = useRef<number>(0)
   const dotsCacheRef = useRef<Map<string, { element: d3.Selection<SVGRectElement, MapPoint, null, undefined>; data: MapPoint }>>(new Map())
   const lastUpdateRef = useRef<number>(0)
+  const lastChakraUpdateRef = useRef<number>(0)
+  const cachedChakrasRef = useRef<DynamicChakra[]>([])
+  const lastAttacksRef = useRef<DDoSAttack[]>([])
+  const gradientsInitializedRef = useRef<boolean>(false)
 
   useEffect(() => {
     setIsClient(true)
   }, [])
 
-  // Optimized Grid Point Generation with Chunked Processing
+  // Full World Map Grid Point Generation with Accurate Landmass Detection
   useEffect(() => {
     if (!isClient) return
 
     setIsLoading(true)
     
+    const projection = d3Geo.geoMercator()
+      .scale(width / 6.5)
+      .translate([width / 2, height / 2])
+      .center([0, 20])
+
+    // Load world atlas and generate full accurate map
     d3.json("https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json")
-      .then((worldData: any) => {
-        if (!worldData) {
+      .then((worldData: unknown) => {
+        if (!worldData || typeof worldData !== 'object') {
           setIsLoading(false)
           return
         }
 
-        const countries = feature(worldData, worldData.objects.countries as any)
-        const projection = d3Geo.geoMercator()
-          .scale(width / 6.5)
-          .translate([width / 2, height / 2])
-          .center([0, 20])
-
+        const countries = feature(worldData as Parameters<typeof feature>[0], (worldData as { objects: { countries: unknown } }).objects.countries as Parameters<typeof feature>[1])
         const points: MapPoint[] = []
-        const step = 6 // Slightly larger step for better performance
-        const chunkSize = 30 // Process 30 rows at a time
+        const step = 6 // Step size for full coverage
         
-        let currentY = 0
-        
-        const processChunk = () => {
-          const endY = Math.min(currentY + chunkSize, height)
-          
-          for (let y = currentY; y < endY; y += step) {
-            for (let x = 0; x <= width; x += step) {
-              const inverted = projection.invert?.([x, y])
-              if (inverted && d3Geo.geoContains(countries, inverted)) {
-                points.push({ x, y, r: 1.5 })
-              }
+        // Generate points for entire map using accurate geoContains
+        for (let y = 0; y <= height; y += step) {
+          for (let x = 0; x <= width; x += step) {
+            const inverted = projection.invert?.([x, y])
+            if (inverted && d3Geo.geoContains(countries, inverted)) {
+              points.push({ x, y, r: 1.5 })
             }
-          }
-          
-          currentY = endY
-          
-          if (currentY < height) {
-            // Use requestIdleCallback if available, otherwise setTimeout
-            if (typeof requestIdleCallback !== 'undefined') {
-              requestIdleCallback(processChunk, { timeout: 16 })
-            } else {
-              setTimeout(processChunk, 0)
-            }
-          } else {
-            setMapPoints(points)
-            setIsLoading(false)
           }
         }
         
-        processChunk()
+        setMapPoints(points)
+        setIsLoading(false)
       })
-      .catch(() => setIsLoading(false))
+      .catch(() => {
+        setIsLoading(false)
+      })
   }, [isClient, width, height])
 
   // Subscribe to data
@@ -192,7 +180,6 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
         const lastCluster = clusters[clusters.length - 1] || clusters[0]
         const avgLat = lastCluster.reduce((sum, a) => sum + a.targetLat, 0) / lastCluster.length
         const avgLng = lastCluster.reduce((sum, a) => sum + a.targetLng, 0) / lastCluster.length
-        const [cx, cy] = projection([avgLng, avgLat]) || [width/2, height/2]
         
         // Or find the northernmost existing chakra
         const northernmost = chakras.reduce((prev, curr) => 
@@ -220,7 +207,7 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
 
       return chakras
     }
-  }, [])
+  }, [width, height])
 
   // Animation & Logic Loop
   useEffect(() => {
@@ -237,12 +224,14 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
     let pulseLayer = svg.select<SVGGElement>(".pulse-layer")
     let snakeLayer = svg.select<SVGGElement>(".snake-layer")
     let chakraLayer = svg.select<SVGGElement>(".chakra-layer")
+    let attackLayer = svg.select<SVGGElement>(".attack-layer")
 
     if (backgroundLayer.empty()) {
       backgroundLayer = svg.append("g").attr("class", "background-layer")
       pulseLayer = svg.append("g").attr("class", "pulse-layer")
       snakeLayer = svg.append("g").attr("class", "snake-layer")
       chakraLayer = svg.append("g").attr("class", "chakra-layer")
+      attackLayer = svg.append("g").attr("class", "attack-layer")
     }
 
     // Initial render of dots (only once)
@@ -267,8 +256,8 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
       const now = time * 0.001
       timeRef.current = now
       
-      // Throttle updates to ~60fps
-      if (now - lastUpdateRef.current < 0.016) {
+      // Throttle updates to ~30fps for better performance
+      if (now - lastUpdateRef.current < 0.033) {
         requestRef.current = requestAnimationFrame(animate)
         return
       }
@@ -276,71 +265,40 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
       
       snakeProgressRef.current = (snakeProgressRef.current + 0.002) % 1
 
-      // Calculate chakras
-      const currentChakras = calculateDynamicChakras(attacks, projection)
+      // Cache chakras - only recalculate every 500ms or when attacks change significantly
+      const attacksChanged = attacks.length !== lastAttacksRef.current.length
+      if (now - lastChakraUpdateRef.current > 0.5 || attacksChanged || cachedChakrasRef.current.length === 0) {
+        // Calculate new chakras at their final positions (no interpolation)
+        cachedChakrasRef.current = calculateDynamicChakras(attacks, projection)
+        lastChakraUpdateRef.current = now
+        lastAttacksRef.current = attacks
+      }
+      const currentChakras = cachedChakrasRef.current
 
-      // Grow and shine effect for chakras (replaces shockwaves)
-      // Each chakra grows and shines with pulsing energy
+      // Simplified chakra pulse effect - reduce DOM operations
       pulseLayer.selectAll("*").remove()
       
       currentChakras.forEach((chakra, chakraIndex) => {
         const pulsePhase = (now * 2 + chakraIndex * 0.5) % (Math.PI * 2)
-        const growFactor = (Math.sin(pulsePhase) + 1) / 2 // 0 to 1
-        const shineIntensity = Math.sin(pulsePhase * 2) * 0.5 + 0.5 // 0 to 1
+        const growFactor = (Math.sin(pulsePhase) + 1) / 2
+        const shineIntensity = Math.sin(pulsePhase * 2) * 0.5 + 0.5
         
-        // Base size that grows
         const baseSize = 8
-        const maxSize = 25
+        const maxSize = 20 // Reduced from 25
         const currentSize = baseSize + (maxSize - baseSize) * growFactor
         
-        // Outer glow ring
-        const glowSize = currentSize * 1.8
-        const glowOpacity = shineIntensity * 0.4
-        
+        // Single glow ring (removed extra layers for performance)
         pulseLayer.append("circle")
           .attr("cx", chakra.cx)
           .attr("cy", chakra.cy)
-          .attr("r", glowSize)
+          .attr("r", currentSize * 1.5)
           .attr("fill", chakra.color)
-          .attr("opacity", glowOpacity)
+          .attr("opacity", shineIntensity * 0.5)
           .attr("filter", "url(#glow)")
-          .attr("class", "chakra-glow")
-        
-        // Inner shine core
-        const coreSize = currentSize * 0.6
-        const coreOpacity = 0.7 + shineIntensity * 0.3
-        
-        pulseLayer.append("circle")
-          .attr("cx", chakra.cx)
-          .attr("cy", chakra.cy)
-          .attr("r", coreSize)
-          .attr("fill", chakra.color)
-          .attr("opacity", coreOpacity)
-          .attr("filter", "url(#glow)")
-          .attr("class", "chakra-shine")
-        
-        // Energy particles around chakra
-        for (let i = 0; i < 8; i++) {
-          const angle = (i / 8) * Math.PI * 2 + pulsePhase
-          const distance = currentSize * 1.3
-          const particleX = chakra.cx + Math.cos(angle) * distance
-          const particleY = chakra.cy + Math.sin(angle) * distance
-          const particleSize = 2 + Math.sin(pulsePhase * 3 + i) * 1
-          
-          pulseLayer.append("circle")
-            .attr("cx", particleX)
-            .attr("cy", particleY)
-            .attr("r", particleSize)
-            .attr("fill", chakra.color)
-            .attr("opacity", shineIntensity * 0.6)
-            .attr("filter", "url(#glow)")
-            .attr("class", "chakra-particle")
-        }
       })
 
       // Update dots based on chakra proximity (cyberpunk colors)
       if (currentChakras.length > 0 && dotsCacheRef.current.size > 0) {
-        const cyberpunkColors = ["#00ff9f", "#00b8ff", "#001eff", "#bd00ff", "#d600ff"]
         const totalIntensity = attacks.reduce((acc, curr) => acc + curr.intensity, 0)
         const sicknessLevel = Math.min(totalIntensity / 500, 1)
         const checkRadius = 80 // Chakra influence radius
@@ -550,23 +508,9 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
       // Remove old segment and connection gradients
       defs.selectAll("[id^='segmentGradient']").remove()
       defs.selectAll("[id^='connectionGradient']").remove()
-      defs.selectAll("[id^='psychedelicGradient']").remove()
+      defs.selectAll("[id^='overlayGradient']").remove()
+      defs.selectAll("[id^='attackGradient']").remove()
 
-      // Psychedelic color generator - cycles through spectrum with saturation
-      const getPsychedelicColor = (hueOffset: number, time: number, saturation: number = 1, lightness: number = 0.5): string => {
-        const hue = ((time * 60 + hueOffset) % 360) / 360
-        return d3.hsl(hue, saturation, lightness).toString()
-      }
-
-      // Get psychedelic gradient colors
-      const getPsychedelicGradient = (offset: number, time: number, steps: number = 7): string[] => {
-        const colors: string[] = []
-        for (let i = 0; i < steps; i++) {
-          const hue = ((time * 60 + offset + (i * 360 / steps)) % 360) / 360
-          colors.push(d3.hsl(hue, 1, 0.6).toString())
-        }
-        return colors
-      }
 
       // Add enhanced glow filters if not exists
       if (defs.select("#glow").empty()) {
@@ -600,7 +544,7 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
 
       const strandLine = d3.line().curve(d3.curveBasis)
 
-      // Render pulsing energy connection lines between ALL chakras
+      // Optimized connection rendering - only nearby chakras, single line per connection
       const connectionLayer = svg.select<SVGGElement>(".connection-layer")
       if (connectionLayer.empty()) {
         svg.append("g").attr("class", "connection-layer")
@@ -608,46 +552,49 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
       
       connectionLayer.selectAll("*").remove()
       
-      // Create connections between all chakra pairs
+      // Only render connections between adjacent chakras or within distance threshold
+      const maxConnectionDistance = 300 // Limit connections to nearby chakras
       currentChakras.forEach((chakraA, i) => {
         currentChakras.forEach((chakraB, j) => {
-          if (i >= j) return // Avoid duplicates and self-connections
+          if (i >= j) return // Avoid duplicates
+          
+          // Distance check - only connect nearby chakras
+          const dist = Math.sqrt(Math.pow(chakraA.cx - chakraB.cx, 2) + Math.pow(chakraA.cy - chakraB.cy, 2))
+          if (dist > maxConnectionDistance) return
           
           const pulsePhase = (now * 1.5 + (i + j) * 0.3) % (Math.PI * 2)
-          const pulseOpacity = (Math.sin(pulsePhase) + 1) / 2 * 0.4 + 0.2
-          const pulseWidth = 1 + Math.sin(pulsePhase * 2) * 0.5
+          const pulseOpacity = (Math.sin(pulsePhase) + 1) / 2 * 0.3 + 0.15
+          const pulseWidth = 1 + Math.sin(pulsePhase * 2) * 0.3
           
-          // Create gradient for connection line
+          // Single connection line with gradient (no overlays for performance)
           const connectionGradientId = `connectionGradient-${i}-${j}`
-          const connGradient = defs.append("linearGradient")
-            .attr("id", connectionGradientId)
-            .attr("gradientUnits", "userSpaceOnUse")
-            .attr("x1", chakraA.cx)
-            .attr("y1", chakraA.cy)
-            .attr("x2", chakraB.cx)
-            .attr("y2", chakraB.cy)
           
-          // Psychedelic color interpolation with spectrum cycling
-          const psychedelicColors = getPsychedelicGradient((i + j) * 40 + now * 50, now, 7)
-          const midColor = d3.interpolateRgb(chakraA.color, chakraB.color)(0.5)
-          const trippyOverlay = d3.interpolateRgb(
-            d3.rgb(chakraA.color).brighter(2).toString(),
-            d3.rgb(chakraB.color).brighter(2).toString()
-          )(Math.sin(now * 4) * 0.5 + 0.5)
-          
-          // Blend chakra colors with psychedelic spectrum
-          psychedelicColors.forEach((psyColor, idx) => {
-            const offset = (idx / (psychedelicColors.length - 1)) * 100
-            const blendFactor = Math.sin(now * 3 + idx) * 0.3 + 0.7
-            const blendedColor = idx === 0 ? d3.interpolateRgb(chakraA.color, psyColor)(blendFactor) :
-                                 idx === psychedelicColors.length - 1 ? d3.interpolateRgb(chakraB.color, psyColor)(blendFactor) :
-                                 d3.interpolateRgb(midColor, psyColor)(blendFactor)
+          // Reuse gradient if it exists, or create it
+          if (!gradientsInitializedRef.current || !defs.select(`#${connectionGradientId}`).node()) {
+            const connGradient = defs.append("linearGradient")
+              .attr("id", connectionGradientId)
+              .attr("gradientUnits", "userSpaceOnUse")
+              .attr("x1", chakraA.cx)
+              .attr("y1", chakraA.cy)
+              .attr("x2", chakraB.cx)
+              .attr("y2", chakraB.cy)
+            
+            const primaryMidColor = d3.interpolateRgb(chakraA.color, chakraB.color)(0.5)
+            
             connGradient.append("stop")
-              .attr("offset", `${offset}%`)
-              .attr("stop-color", blendedColor)
-          })
+              .attr("offset", "0%")
+              .attr("stop-color", chakraA.color)
+            
+            connGradient.append("stop")
+              .attr("offset", "50%")
+              .attr("stop-color", primaryMidColor)
+            
+            connGradient.append("stop")
+              .attr("offset", "100%")
+              .attr("stop-color", chakraB.color)
+          }
           
-          // Main connection line with intense glow
+          // Single connection line
           connectionLayer.append("line")
             .attr("x1", chakraA.cx)
             .attr("y1", chakraA.cy)
@@ -655,49 +602,55 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
             .attr("y2", chakraB.cy)
             .attr("stroke", `url(#${connectionGradientId})`)
             .attr("stroke-width", pulseWidth * 1.5)
-            .attr("opacity", pulseOpacity * 1.2)
-            .attr("filter", "url(#psychedelicGlow)")
-            .attr("class", "energy-connection")
-          
-          // Psychedelic overlay line 1 - spectrum cycling
-          connectionLayer.append("line")
-            .attr("x1", chakraA.cx)
-            .attr("y1", chakraA.cy)
-            .attr("x2", chakraB.cx)
-            .attr("y2", chakraB.cy)
-            .attr("stroke", getPsychedelicColor((i + j) * 30 + now * 60, now))
-            .attr("stroke-width", pulseWidth * 0.6)
-            .attr("opacity", pulseOpacity * 0.8)
-            .attr("stroke-dasharray", `${5 + Math.sin(now * 2) * 3},${5 + Math.cos(now * 2) * 3}`)
-            .attr("filter", "url(#psychedelicGlow)")
-            .attr("class", "psychedelic-overlay")
-          
-          // Psychedelic overlay line 2 - chaotic phase shift
-          connectionLayer.append("line")
-            .attr("x1", chakraA.cx)
-            .attr("y1", chakraA.cy)
-            .attr("x2", chakraB.cx)
-            .attr("y2", chakraB.cy)
-            .attr("stroke", getPsychedelicColor((i + j) * 30 + now * 60 + 180, now))
-            .attr("stroke-width", pulseWidth * 0.4)
-            .attr("opacity", pulseOpacity * 0.6)
-            .attr("stroke-dasharray", `${3 + Math.sin(now * 3) * 2},${3 + Math.cos(now * 3) * 2}`)
+            .attr("opacity", pulseOpacity)
             .attr("filter", "url(#glow)")
-            .attr("class", "psychedelic-overlay-2")
-          
-          // Trippy overlay line 3 - pulsing aura
-          connectionLayer.append("line")
-            .attr("x1", chakraA.cx)
-            .attr("y1", chakraA.cy)
-            .attr("x2", chakraB.cx)
-            .attr("y2", chakraB.cy)
-            .attr("stroke", trippyOverlay)
-            .attr("stroke-width", pulseWidth * 0.2)
-            .attr("opacity", (pulseOpacity * 0.4) * (0.5 + Math.sin(now * 5) * 0.5))
-            .attr("stroke-dasharray", "2,8")
-            .attr("filter", "url(#glow)")
-            .attr("class", "psychedelic-overlay-3")
         })
+      })
+      
+      gradientsInitializedRef.current = true
+
+      // Optimized attack line rendering - limit number and simplify
+      attackLayer.selectAll("*").remove()
+      
+      // Only render most recent/intense attacks (max 10 for performance)
+      const maxAttacksToRender = 10
+      const topAttacks = attacks
+        .sort((a, b) => b.intensity - a.intensity)
+        .slice(0, maxAttacksToRender)
+      
+      topAttacks.forEach((attack, attackIdx) => {
+        const [sourceX, sourceY] = projection([attack.sourceLng, attack.sourceLat]) || [0, 0]
+        const [targetX, targetY] = projection([attack.targetLng, attack.targetLat]) || [0, 0]
+        
+        if (!sourceX || !sourceY || !targetX || !targetY) return
+        
+        // Simplified chakra detection - find nearest target chakra only
+        let nearestChakra: DynamicChakra | null = null
+        let minDist = Infinity
+        
+        for (const chakra of currentChakras) {
+          const dist = Math.sqrt(Math.pow(targetX - chakra.cx, 2) + Math.pow(targetY - chakra.cy, 2))
+          if (dist < minDist) {
+            minDist = dist
+            nearestChakra = chakra
+          }
+        }
+        
+        const attackColor = nearestChakra !== null ? nearestChakra.color : "#ff0066"
+        const intensityFactor = attack.intensity / 100
+        const attackOpacity = 0.2 + intensityFactor * 0.4
+        const attackWidth = 0.5 + intensityFactor * 1
+        
+        // Simple line without gradient (better performance)
+        attackLayer.append("line")
+          .attr("x1", sourceX)
+          .attr("y1", sourceY)
+          .attr("x2", targetX)
+          .attr("y2", targetY)
+          .attr("stroke", attackColor)
+          .attr("stroke-width", attackWidth)
+          .attr("opacity", attackOpacity * (0.5 + Math.sin(now * 2 + attackIdx) * 0.5))
+          .attr("stroke-dasharray", "3,3")
       })
 
       // Split snake into segments between each pair of chakras with trippy interpolation
@@ -725,16 +678,16 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
 
         if (segmentStrand1.length < 2) continue
 
-        // Create psychedelic trippy gradient with spectrum cycling
+        // Create rainbow gradient based on connected chakras
         const gradientId1 = `segmentGradient1-${segIdx}`
         const gradientId2 = `segmentGradient2-${segIdx}`
-        const psychedelicGradientId1 = `psychedelicGradient1-${segIdx}`
-        const psychedelicGradientId2 = `psychedelicGradient2-${segIdx}`
+        const overlayGradientId1 = `overlayGradient1-${segIdx}`
+        const overlayGradientId2 = `overlayGradient2-${segIdx}`
         
         const segStart1 = segmentStrand1[0]
         const segEnd1 = segmentStrand1[segmentStrand1.length - 1]
         
-        // Main gradient blending chakra colors with psychedelic spectrum
+        // Main gradient: pure chakra color rainbow from chakraA to chakraB
         const g1 = defs.append("linearGradient")
           .attr("id", gradientId1)
           .attr("gradientUnits", "userSpaceOnUse")
@@ -743,39 +696,40 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
           .attr("x2", segEnd1[0])
           .attr("y2", segEnd1[1])
         
-        const psychedelicColors1 = getPsychedelicGradient(segIdx * 50 + now * 30, now, 7)
-        const chakraBlend1 = d3.interpolateRgb(chakraA.color, chakraB.color)(0.5)
-        
-        psychedelicColors1.forEach((psyColor, idx) => {
-          const offset = (idx / (psychedelicColors1.length - 1)) * 100
-          const blendFactor = Math.sin(now * 2 + idx * 0.5) * 0.4 + 0.6
-          const blendedColor = idx === 0 ? d3.interpolateRgb(chakraA.color, psyColor)(blendFactor) :
-                               idx === psychedelicColors1.length - 1 ? d3.interpolateRgb(chakraB.color, psyColor)(blendFactor) :
-                               d3.interpolateRgb(chakraBlend1, psyColor)(blendFactor)
+        // Create smooth rainbow transition between chakra colors
+        const gradientSteps = 8
+        for (let i = 0; i <= gradientSteps; i++) {
+          const t = i / gradientSteps
+          const color = d3.interpolateRgb(chakraA.color, chakraB.color)(t)
           g1.append("stop")
-            .attr("offset", `${offset}%`)
-            .attr("stop-color", blendedColor)
-        })
+            .attr("offset", `${t * 100}%`)
+            .attr("stop-color", color)
+        }
 
-        // Pure psychedelic gradient for overlay
-        const pg1 = defs.append("linearGradient")
-          .attr("id", psychedelicGradientId1)
+        // Overlay gradient: brightened version for glow effect
+        const og1 = defs.append("linearGradient")
+          .attr("id", overlayGradientId1)
           .attr("gradientUnits", "userSpaceOnUse")
           .attr("x1", segStart1[0])
           .attr("y1", segStart1[1])
           .attr("x2", segEnd1[0])
           .attr("y2", segEnd1[1])
         
-        psychedelicColors1.forEach((color, idx) => {
-          pg1.append("stop")
-            .attr("offset", `${(idx / (psychedelicColors1.length - 1)) * 100}%`)
+        const brightA = d3.rgb(chakraA.color).brighter(1.2)
+        const brightB = d3.rgb(chakraB.color).brighter(1.2)
+        
+        for (let i = 0; i <= gradientSteps; i++) {
+          const t = i / gradientSteps
+          const color = d3.interpolateRgb(brightA, brightB)(t)
+          og1.append("stop")
+            .attr("offset", `${t * 100}%`)
             .attr("stop-color", color)
-        })
+        }
 
         const segStart2 = segmentStrand2[0]
         const segEnd2 = segmentStrand2[segmentStrand2.length - 1]
         
-        // Main gradient for strand 2
+        // Main gradient for strand 2: reverse direction for visual variety
         const g2 = defs.append("linearGradient")
           .attr("id", gradientId2)
           .attr("gradientUnits", "userSpaceOnUse")
@@ -784,106 +738,58 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
           .attr("x2", segEnd2[0])
           .attr("y2", segEnd2[1])
         
-        const psychedelicColors2 = getPsychedelicGradient(segIdx * 50 + now * 30 + 180, now, 7)
-        const chakraBlend2 = d3.interpolateRgb(chakraA.color, chakraB.color)(0.5)
-        
-        psychedelicColors2.forEach((psyColor, idx) => {
-          const offset = (idx / (psychedelicColors2.length - 1)) * 100
-          const blendFactor = Math.sin(now * 2 + idx * 0.5) * 0.4 + 0.6
-          const blendedColor = idx === 0 ? d3.interpolateRgb(chakraA.color, psyColor)(blendFactor) :
-                               idx === psychedelicColors2.length - 1 ? d3.interpolateRgb(chakraB.color, psyColor)(blendFactor) :
-                               d3.interpolateRgb(chakraBlend2, psyColor)(blendFactor)
+        // Reverse gradient for strand 2 (chakraB to chakraA)
+        for (let i = 0; i <= gradientSteps; i++) {
+          const t = i / gradientSteps
+          const color = d3.interpolateRgb(chakraB.color, chakraA.color)(t)
           g2.append("stop")
-            .attr("offset", `${offset}%`)
-            .attr("stop-color", blendedColor)
-        })
+            .attr("offset", `${t * 100}%`)
+            .attr("stop-color", color)
+        }
 
-        // Pure psychedelic gradient for overlay strand 2
-        const pg2 = defs.append("linearGradient")
-          .attr("id", psychedelicGradientId2)
+        // Overlay gradient for strand 2
+        const og2 = defs.append("linearGradient")
+          .attr("id", overlayGradientId2)
           .attr("gradientUnits", "userSpaceOnUse")
           .attr("x1", segStart2[0])
           .attr("y1", segStart2[1])
           .attr("x2", segEnd2[0])
           .attr("y2", segEnd2[1])
         
-        psychedelicColors2.forEach((color, idx) => {
-          pg2.append("stop")
-            .attr("offset", `${(idx / (psychedelicColors2.length - 1)) * 100}%`)
+        for (let i = 0; i <= gradientSteps; i++) {
+          const t = i / gradientSteps
+          const color = d3.interpolateRgb(brightB, brightA)(t)
+          og2.append("stop")
+            .attr("offset", `${t * 100}%`)
             .attr("stop-color", color)
-        })
+        }
 
-        // Render segment strand 1 with psychedelic glow - main path
+        // Simplified snake strands - single layer per strand for performance
         snakeLayer.append("path")
           .attr("d", strandLine(segmentStrand1) || "")
           .attr("fill", "none")
           .attr("stroke", `url(#${gradientId1})`)
-          .attr("stroke-width", 3.5)
+          .attr("stroke-width", 3)
           .attr("stroke-linecap", "round")
-          .attr("class", `snake-segment-${segIdx}`)
-          .attr("filter", "url(#psychedelicGlow)")
-
-        // Psychedelic overlay layer 1 - pure spectrum
-        snakeLayer.append("path")
-          .attr("d", strandLine(segmentStrand1) || "")
-          .attr("fill", "none")
-          .attr("stroke", `url(#${psychedelicGradientId1})`)
-          .attr("stroke-width", 2.5)
-          .attr("stroke-linecap", "round")
-          .attr("opacity", 0.85)
-          .attr("filter", "url(#psychedelicGlow)")
-
-        // Psychedelic overlay layer 2 (thinner, more transparent)
-        snakeLayer.append("path")
-          .attr("d", strandLine(segmentStrand1) || "")
-          .attr("fill", "none")
-          .attr("stroke", getPsychedelicColor(segIdx * 50 + now * 40, now))
-          .attr("stroke-width", 1.5)
-          .attr("stroke-linecap", "round")
-          .attr("opacity", 0.6)
-          .attr("stroke-dasharray", "4,4")
           .attr("filter", "url(#glow)")
 
-        // Render segment strand 2 with psychedelic glow - main path
         snakeLayer.append("path")
           .attr("d", strandLine(segmentStrand2) || "")
           .attr("fill", "none")
           .attr("stroke", `url(#${gradientId2})`)
-          .attr("stroke-width", 3.5)
+          .attr("stroke-width", 3)
           .attr("stroke-linecap", "round")
-          .attr("class", `snake-segment-${segIdx}`)
-          .attr("filter", "url(#psychedelicGlow)")
-
-        // Psychedelic overlay layer 1 for strand 2
-        snakeLayer.append("path")
-          .attr("d", strandLine(segmentStrand2) || "")
-          .attr("fill", "none")
-          .attr("stroke", `url(#${psychedelicGradientId2})`)
-          .attr("stroke-width", 2.5)
-          .attr("stroke-linecap", "round")
-          .attr("opacity", 0.85)
-          .attr("filter", "url(#psychedelicGlow)")
-
-        // Psychedelic overlay layer 2 for strand 2
-        snakeLayer.append("path")
-          .attr("d", strandLine(segmentStrand2) || "")
-          .attr("fill", "none")
-          .attr("stroke", getPsychedelicColor(segIdx * 50 + now * 40 + 180, now))
-          .attr("stroke-width", 1.5)
-          .attr("stroke-linecap", "round")
-          .attr("opacity", 0.6)
-          .attr("stroke-dasharray", "4,4")
           .attr("filter", "url(#glow)")
       }
 
-      // Cross-links with dynamic kundalini energy - color based on segment
+      // Simplified cross-links - less frequent for performance
       snakePoints.forEach((pt, i) => {
-        if (i % 8 === 0) {
+        if (i % 12 === 0) { // Reduced frequency from 8 to 12
           const p1 = strand1Data[i]
           const p2 = strand2Data[i]
           if (!p1 || !p2) return
           
-          // Determine which segment this point belongs to
+          // Find segment for color
           let segmentIdx = 0
           for (let segIdx = 0; segIdx < sortedIndices.length; segIdx++) {
             const startIdx = sortedIndices[segIdx]
@@ -902,16 +808,10 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
             ? sortedChakras[0] 
             : sortedChakras[segmentIdx + 1]
           
-          const progress = i / snakePoints.length
-          const frequencyVariation = 1 + Math.sin(progress * Math.PI * 3 + now * 1.5) * 0.3
-          const frequency = baseFrequency * frequencyVariation
-          const opacity = (Math.sin(pt.index * frequency - now * speed) + 1) / 2
+          const frequency = baseFrequency * 1.2
+          const opacity = (Math.sin(pt.index * frequency - now * speed) + 1) / 2 * 0.6
           
-          // Variable thickness based on energy
-          const energyPulse = 1 + Math.sin(progress * Math.PI * 6 + now * 2) * 0.3
-          const lineWidth = 1 * energyPulse
-          
-          // Psychedelic color interpolation for cross-link
+          // Simplified color calculation
           const segmentStart = sortedIndices[segmentIdx]
           const segmentEnd = segmentIdx === sortedIndices.length - 1 
             ? snakePoints.length - 1 
@@ -920,30 +820,16 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
             ? (i - segmentStart) / (segmentEnd - segmentStart) 
             : 0
           const linkColor = d3.interpolateRgb(chakraA.color, chakraB.color)(segmentProgress)
-          const psychedelicLink = getPsychedelicColor(i * 3 + segmentIdx * 40 + now * 50, now)
-          const trippyLinkColor = d3.interpolateRgb(linkColor, psychedelicLink)(0.8)
           
-          // Main psychedelic cross-link
+          // Single cross-link (no overlay for performance)
           snakeLayer.append("line")
             .attr("x1", p1[0])
             .attr("y1", p1[1])
             .attr("x2", p2[0])
             .attr("y2", p2[1])
-            .attr("stroke", trippyLinkColor.toString())
-            .attr("stroke-width", lineWidth * 1.5)
-            .attr("opacity", opacity * 0.8)
-            .attr("filter", "url(#psychedelicGlow)")
-          
-          // Psychedelic overlay cross-link
-          snakeLayer.append("line")
-            .attr("x1", p1[0])
-            .attr("y1", p1[1])
-            .attr("x2", p2[0])
-            .attr("y2", p2[1])
-            .attr("stroke", psychedelicLink)
-            .attr("stroke-width", lineWidth * 0.5)
-            .attr("opacity", opacity * 0.5)
-            .attr("filter", "url(#glow)")
+            .attr("stroke", linkColor)
+            .attr("stroke-width", 1)
+            .attr("opacity", opacity)
         }
       })
 
@@ -1005,13 +891,11 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
           ? sortedChakras[0] 
           : sortedChakras[segmentIdx + 1]
         
-        // Psychedelic color interpolation for snake head
+        // Chakra color interpolation for snake head
         const headColor1 = d3.interpolateRgb(chakraA.color, chakraB.color)(segmentProgress)
-        const psychedelicHead1 = getPsychedelicColor(headIndex * 4 + now * 60, now)
-        const trippyHead1 = d3.interpolateRgb(headColor1, psychedelicHead1)(0.8)
-        const headColor2 = d3.interpolateRgb(chakraA.color, chakraB.color)(segmentProgress)
-        const psychedelicHead2 = getPsychedelicColor(headIndex * 4 + now * 60 + 180, now)
-        const trippyHead2 = d3.interpolateRgb(headColor2, psychedelicHead2)(0.8)
+        const headColor2 = d3.interpolateRgb(chakraB.color, chakraA.color)(segmentProgress)
+        const brightHead1 = d3.rgb(headColor1).brighter(1.2).toString()
+        const brightHead2 = d3.rgb(headColor2).brighter(1.2).toString()
         
         // Check if head is in pause zone
         let headPauseIntensity = 0
@@ -1022,128 +906,142 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
           }
         })
         
-        // Enhanced psychedelic glow when near chakras
+        // Enhanced glow when near chakras
         const nearChakra = headPauseIntensity > 0.5
-        const glowFilter = nearChakra ? "url(#ultraGlow)" : "url(#psychedelicGlow)"
         const headOpacity = 0.95 + Math.sin(now * 5) * 0.05 + (nearChakra ? 0.3 : 0)
         const headSizeMultiplier = 1 + headPauseIntensity * 0.5 + Math.sin(now * 6) * 0.2
         
-        // Main head circles with psychedelic colors
+        // Simplified snake head - reduce aura layers for performance
         snakeLayer.append("circle")
           .attr("cx", headBaseX + headPerpX)
           .attr("cy", headBaseY + headPerpY)
           .attr("r", headSize * headSizeMultiplier)
-          .attr("fill", trippyHead1.toString())
-          .attr("stroke", psychedelicHead1)
-          .attr("stroke-width", 2 + Math.sin(now * 4) * 1)
+          .attr("fill", headColor1)
+          .attr("stroke", brightHead1)
+          .attr("stroke-width", 2)
           .attr("opacity", headOpacity)
-          .attr("filter", glowFilter)
+          .attr("filter", "url(#glow)")
 
         snakeLayer.append("circle")
           .attr("cx", headBaseX - headPerpX)
           .attr("cy", headBaseY - headPerpY)
           .attr("r", headSize * headSizeMultiplier)
-          .attr("fill", trippyHead2.toString())
-          .attr("stroke", psychedelicHead2)
-          .attr("stroke-width", 2 + Math.sin(now * 4) * 1)
+          .attr("fill", headColor2)
+          .attr("stroke", brightHead2)
+          .attr("stroke-width", 2)
           .attr("opacity", headOpacity)
-          .attr("filter", glowFilter)
-        
-        // Psychedelic aura around head
-        snakeLayer.append("circle")
-          .attr("cx", headBaseX + headPerpX)
-          .attr("cy", headBaseY + headPerpY)
-          .attr("r", headSize * headSizeMultiplier * 1.8)
-          .attr("fill", "none")
-          .attr("stroke", getPsychedelicColor(headIndex * 6 + now * 80, now))
-          .attr("stroke-width", 1.5)
-          .attr("opacity", 0.4 + Math.sin(now * 6) * 0.3)
-          .attr("filter", "url(#psychedelicGlow)")
-        
-        snakeLayer.append("circle")
-          .attr("cx", headBaseX - headPerpX)
-          .attr("cy", headBaseY - headPerpY)
-          .attr("r", headSize * headSizeMultiplier * 1.8)
-          .attr("fill", "none")
-          .attr("stroke", getPsychedelicColor(headIndex * 6 + now * 80 + 180, now))
-          .attr("stroke-width", 1.5)
-          .attr("opacity", 0.4 + Math.sin(now * 6) * 0.3)
-          .attr("filter", "url(#psychedelicGlow)")
-        
-        // Additional psychedelic aura layers
-        for (let auraLayer = 0; auraLayer < 2; auraLayer++) {
-          const auraSize = headSize * headSizeMultiplier * (2.2 + auraLayer * 0.4)
-          const auraOpacity = 0.2 - auraLayer * 0.1
-          const auraHueOffset = headIndex * 6 + now * 80 + auraLayer * 120
-          
-          snakeLayer.append("circle")
-            .attr("cx", headBaseX + headPerpX)
-            .attr("cy", headBaseY + headPerpY)
-            .attr("r", auraSize)
-            .attr("fill", "none")
-            .attr("stroke", getPsychedelicColor(auraHueOffset, now))
-            .attr("stroke-width", 1)
-            .attr("opacity", auraOpacity + Math.sin(now * 6 + auraLayer) * 0.1)
-            .attr("stroke-dasharray", "3,3")
-            .attr("filter", "url(#glow)")
-          
-          snakeLayer.append("circle")
-            .attr("cx", headBaseX - headPerpX)
-            .attr("cy", headBaseY - headPerpY)
-            .attr("r", auraSize)
-            .attr("fill", "none")
-            .attr("stroke", getPsychedelicColor(auraHueOffset + 180, now))
-            .attr("stroke-width", 1)
-            .attr("opacity", auraOpacity + Math.sin(now * 6 + auraLayer) * 0.1)
-            .attr("stroke-dasharray", "3,3")
-            .attr("filter", "url(#glow)")
-        }
+          .attr("filter", "url(#glow)")
       }
 
-      // Render chakras
+      // Render chakras with smooth transitions
       const chakraSelection = chakraLayer.selectAll<SVGGElement, DynamicChakra>("g.chakra")
         .data(currentChakras, d => d.id)
 
+      // Enter: new chakras appear smoothly
       const chakraEnter = chakraSelection.enter().append("g").attr("class", "chakra")
-      
+        .attr("transform", d => `translate(${d.cx}, ${d.cy})`)
+        .style("opacity", 0)
+        
       chakraEnter.append("circle")
         .attr("r", 0)
         .attr("class", "chakra-core")
-        .transition().duration(500).attr("r", 8)
-         
+        .attr("fill", d => d.color)
+        .attr("stroke", "#fff")
+        .attr("stroke-width", 1.5)
+        .transition()
+        .duration(800)
+        .ease(d3.easeElasticOut)
+        .attr("r", 8)
+          
       chakraEnter.append("circle")
         .attr("r", 0)
         .attr("class", "chakra-aura")
         .attr("fill", "none")
+        .attr("stroke", d => d.color)
         .attr("stroke-width", 2)
-        .transition().duration(500).attr("r", 18)
+        .transition()
+        .duration(800)
+        .ease(d3.easeElasticOut)
+        .attr("r", 18)
 
       chakraEnter.append("text")
         .attr("dy", -25)
         .attr("text-anchor", "middle")
         .attr("fill", "white")
         .style("font-size", "10px")
-        .style("opacity", 0.7)
+        .style("opacity", 0)
         .text(d => d.name.split(" ")[0])
-
-      chakraSelection.merge(chakraEnter)
         .transition()
-        .duration(1500)
+        .duration(800)
+        .delay(400)
+        .style("opacity", 0.7)
+
+      // Fade in new chakras
+      chakraEnter.transition()
+        .duration(600)
         .ease(d3.easeCubicOut)
+        .style("opacity", 1)
+
+      // Update: set positions immediately (no movement, just fade in/out)
+      chakraSelection
         .attr("transform", d => `translate(${d.cx}, ${d.cy})`)
-         
+        .style("opacity", 1)
+          
       chakraSelection.select(".chakra-core")
+        .transition()
+        .duration(300)
         .attr("fill", d => d.health < 0.5 ? "#555" : d.color)
         .attr("stroke", "#fff")
         .attr("stroke-width", 1.5)
         .attr("r", d => 6 + Math.sin(now * 4 + (d.lat * 0.1)) * 2)
 
       chakraSelection.select(".chakra-aura")
+        .transition()
+        .duration(300)
         .attr("stroke", d => d.health < 0.5 ? "#ff0000" : d.color)
         .attr("stroke-dasharray", d => d.health < 0.5 ? "2,2" : "none")
         .attr("r", d => 15 + Math.sin(now * 2) * 5 * (1 - d.health + 0.2))
 
-      chakraSelection.exit().remove()
+      // Exit: chakras fade out slowly and smoothly
+      const chakraExit = chakraSelection.exit<DynamicChakra>()
+      
+      if (chakraExit.size() > 0) {
+        // Fade out the entire group with slow, smooth transition
+        chakraExit
+          .transition()
+          .duration(2000) // 2 seconds for slow fade
+          .ease(d3.easeCubicInOut)
+          .style("opacity", 0)
+          .attr("transform", (d: DynamicChakra) => {
+            // Scale down while fading for smooth exit
+            return `translate(${d.cx}, ${d.cy}) scale(0.2)`
+          })
+          .on("end", function() {
+            // Remove after transition completes
+            d3.select(this).remove()
+          })
+        
+        // Also fade out individual elements for smoother effect
+        chakraExit.select(".chakra-core")
+          .transition()
+          .duration(2000)
+          .ease(d3.easeCubicInOut)
+          .attr("r", 0)
+          .style("opacity", 0)
+        
+        chakraExit.select(".chakra-aura")
+          .transition()
+          .duration(2000)
+          .ease(d3.easeCubicInOut)
+          .attr("r", 0)
+          .style("opacity", 0)
+        
+        chakraExit.select("text")
+          .transition()
+          .duration(1500)
+          .ease(d3.easeCubicInOut)
+          .style("opacity", 0)
+      }
 
       requestRef.current = requestAnimationFrame(animate)
     }
