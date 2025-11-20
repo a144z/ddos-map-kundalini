@@ -23,12 +23,39 @@ interface DynamicChakra extends Chakra {
   health: number
 }
 
-export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) {
+export function DDoSWorldMap({ width: propWidth, height: propHeight }: DDoSWorldMapProps) {
   const svgRef = useRef<SVGSVGElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
   const [attacks, setAttacks] = useState<DDoSAttack[]>([])
   const [isClient, setIsClient] = useState(false)
   const [mapPoints, setMapPoints] = useState<MapPoint[]>([])
   const [isLoading, setIsLoading] = useState(true)
+  const [dimensions, setDimensions] = useState({ width: propWidth || 1200, height: propHeight || 600 })
+  
+  // Responsive sizing
+  useEffect(() => {
+    if (!isClient) return
+    
+    const updateDimensions = () => {
+      if (containerRef.current) {
+        const rect = containerRef.current.getBoundingClientRect()
+        const newWidth = propWidth || Math.min(rect.width - 32, 1200) // Account for padding
+        const newHeight = propHeight || Math.min((newWidth * 0.5), 600) // Maintain aspect ratio
+        setDimensions({ width: newWidth, height: newHeight })
+      } else {
+        setDimensions({ 
+          width: propWidth || Math.min(window.innerWidth - 32, 1200), 
+          height: propHeight || Math.min((window.innerWidth - 32) * 0.5, 600) 
+        })
+      }
+    }
+    
+    updateDimensions()
+    window.addEventListener('resize', updateDimensions)
+    return () => window.removeEventListener('resize', updateDimensions)
+  }, [isClient, propWidth, propHeight])
+  
+  const { width, height } = dimensions
   
   // Animation refs
   const requestRef = useRef<number>(0)
@@ -45,9 +72,9 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
     setIsClient(true)
   }, [])
 
-  // Full World Map Grid Point Generation with Accurate Landmass Detection
+  // Optimized World Map Grid Point Generation with Responsive Step Size
   useEffect(() => {
-    if (!isClient) return
+    if (!isClient || width === 0 || height === 0) return
 
     setIsLoading(true)
     
@@ -56,7 +83,11 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
       .translate([width / 2, height / 2])
       .center([0, 20])
 
-    // Load world atlas and generate full accurate map
+    // Adaptive step size based on screen size (larger step = fewer points = faster)
+    const isMobile = width < 768
+    const step = isMobile ? 10 : width < 1024 ? 8 : 6 // Larger step on smaller screens
+    
+    // Load world atlas and generate map with chunked processing for better performance
     d3.json("https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json")
       .then((worldData: unknown) => {
         if (!worldData || typeof worldData !== 'object') {
@@ -66,20 +97,40 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
 
         const countries = feature(worldData as Parameters<typeof feature>[0], (worldData as { objects: { countries: unknown } }).objects.countries as Parameters<typeof feature>[1])
         const points: MapPoint[] = []
-        const step = 6 // Step size for full coverage
         
-        // Generate points for entire map using accurate geoContains
-        for (let y = 0; y <= height; y += step) {
-          for (let x = 0; x <= width; x += step) {
-            const inverted = projection.invert?.([x, y])
-            if (inverted && d3Geo.geoContains(countries, inverted)) {
-              points.push({ x, y, r: 1.5 })
+        // Chunked processing for better performance, especially on mobile
+        const chunkSize = isMobile ? 50 : 30
+        let currentY = 0
+        
+        const processChunk = () => {
+          const endY = Math.min(currentY + chunkSize, height)
+          
+          for (let y = currentY; y < endY; y += step) {
+            for (let x = 0; x <= width; x += step) {
+              const inverted = projection.invert?.([x, y])
+              if (inverted && d3Geo.geoContains(countries, inverted)) {
+                points.push({ x, y, r: isMobile ? 1 : 1.5 }) // Smaller dots on mobile
+              }
             }
+          }
+          
+          currentY = endY
+          
+          // Update points progressively for faster perceived loading
+          if (points.length > 0) {
+            setMapPoints([...points])
+          }
+          
+          if (currentY < height) {
+            // Use requestAnimationFrame for smooth processing
+            requestAnimationFrame(processChunk)
+          } else {
+            setIsLoading(false)
           }
         }
         
-        setMapPoints(points)
-        setIsLoading(false)
+        // Start processing
+        processChunk()
       })
       .catch(() => {
         setIsLoading(false)
@@ -256,8 +307,11 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
       const now = time * 0.001
       timeRef.current = now
       
-      // Throttle updates to ~30fps for better performance
-      if (now - lastUpdateRef.current < 0.033) {
+      // Adaptive throttling: lower FPS on mobile for better performance
+      const isMobile = width < 768
+      const throttleTime = isMobile ? 0.05 : 0.033 // ~20fps on mobile, ~30fps on desktop
+      
+      if (now - lastUpdateRef.current < throttleTime) {
         requestRef.current = requestAnimationFrame(animate)
         return
       }
@@ -299,11 +353,17 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
 
       // Update dots based on chakra proximity (cyberpunk colors)
       if (currentChakras.length > 0 && dotsCacheRef.current.size > 0) {
+        const isMobile = width < 768
         const totalIntensity = attacks.reduce((acc, curr) => acc + curr.intensity, 0)
         const sicknessLevel = Math.min(totalIntensity / 500, 1)
-        const checkRadius = 80 // Chakra influence radius
+        const checkRadius = isMobile ? 60 : 80 // Smaller radius on mobile
+        let updateCount = 0
+        const maxUpdatesPerFrame = isMobile ? 200 : 500 // Limit updates on mobile
 
         dotsCacheRef.current.forEach(({ element, data }) => {
+          // Skip updates on mobile if we've hit the limit
+          if (isMobile && updateCount >= maxUpdatesPerFrame) return
+          updateCount++
           let maxProximityEffect = 0
           let closestChakraColor = "#00ff9f"
           
@@ -1055,40 +1115,44 @@ export function DDoSWorldMap({ width = 1200, height = 600 }: DDoSWorldMapProps) 
   }, [mapPoints, attacks, width, height, calculateDynamicChakras])
 
   return (
-    <div className="w-full h-full flex flex-col items-center justify-center bg-black rounded-lg p-4 relative overflow-hidden">
+    <div 
+      ref={containerRef}
+      className="w-full h-full flex flex-col items-center justify-center bg-black rounded-lg p-2 sm:p-4 relative overflow-hidden"
+    >
       {isLoading && (
         <div className="absolute inset-0 flex items-center justify-center z-50 bg-black/80">
-          <div className="text-white font-mono text-sm">Loading planetary data...</div>
+          <div className="text-white font-mono text-xs sm:text-sm">Loading planetary data...</div>
         </div>
       )}
       
       {/* CRT Overlay */}
       <div className="absolute inset-0 pointer-events-none z-10 bg-[linear-gradient(rgba(18,16,16,0)_50%,rgba(0,0,0,0.25)_50%),linear-gradient(90deg,rgba(255,0,0,0.06),rgba(0,255,0,0.02),rgba(0,0,255,0.06))] bg-[length:100%_2px,3px_100%] pointer-events-none"></div>
       
-      <div className="absolute top-6 left-0 right-0 text-center z-20 pointer-events-none">
-        <h2 className="text-3xl font-bold text-white mb-1 tracking-[0.2em] uppercase">
+      <div className="absolute top-2 sm:top-6 left-0 right-0 text-center z-20 pointer-events-none px-2">
+        <h2 className="text-lg sm:text-2xl md:text-3xl font-bold text-white mb-1 tracking-[0.1em] sm:tracking-[0.2em] uppercase">
           Bio-Digital Threat Sequence
         </h2>
-        <p className="text-xs text-gray-500 font-mono tracking-widest">
+        <p className="text-[10px] sm:text-xs text-gray-500 font-mono tracking-wider sm:tracking-widest">
           MONITORING LIVE NEURAL PATHWAYS
         </p>
       </div>
 
-      <div className="w-full h-full relative bg-[#0a0a0a]">
+      <div className="w-full h-full relative bg-[#0a0a0a] flex items-center justify-center">
         <svg
           ref={svgRef}
-          width="100%"
+          width={width}
           height={height}
           viewBox={`0 0 ${width} ${height}`}
+          className="max-w-full max-h-full"
           style={{ filter: "drop-shadow(0 0 10px rgba(120, 50, 255, 0.2))" }}
         />
       </div>
       
-      <div className="absolute bottom-8 left-8 z-20 flex flex-col gap-2 font-mono text-[10px] text-gray-500">
+      <div className="absolute bottom-2 sm:bottom-8 left-2 sm:left-8 z-20 flex flex-col gap-1 sm:gap-2 font-mono text-[8px] sm:text-[10px] text-gray-500">
         <div>SEQUENCE: ACTIVE</div>
         <div>NODES: {attacks.length}</div>
         <div>SYNC: {attacks.length > 0 ? Math.floor((attacks.length / 20) * 100) : 0}%</div>
-        <div>MAP POINTS: {mapPoints.length}</div>
+        <div className="hidden sm:block">MAP POINTS: {mapPoints.length}</div>
       </div>
     </div>
   )
